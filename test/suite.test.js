@@ -195,6 +195,17 @@ test("model-switch supports opencode/* without models.json and 1-arg model inspe
       cwd: sb.projA, env: sb.env, encoding: "utf8",
     });
     assert.ok(resMissing.stdout.includes("no sessions for folder"), resMissing.stdout);
+
+    // Symlinked folder alias matches stored directory
+    if (process.platform !== "win32") {
+      const linkDir = path.join(sb.root, "proj-a-link");
+      fs.symlinkSync(sb.projA, linkDir);
+      const resSym = child_process.spawnSync(process.execPath, [CLI, "sessions", "."], {
+        cwd: linkDir, env: sb.env, encoding: "utf8",
+      });
+      assert.equal(resSym.status, 0);
+      assert.ok(resSym.stdout.includes("ses_a1"), resSym.stdout);
+    }
   } finally {
     fs.rmSync(sb.root, { recursive: true, force: true });
   }
