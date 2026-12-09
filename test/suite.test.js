@@ -438,3 +438,67 @@ test("proxy-bridge relays half-closed CONNECT tunnels and closes sockets on 400/
     await new Promise((r) => tcpOrigin.close(r));
   }
 });
+
+test("tor helper builds isolated URLs, talks to ControlPort, and reset --dry reports tor rotation", async () => {
+  const torMod = require(path.join(REPO, "lib", "tor.js"));
+  const u1 = torMod.torUrl("127.0.0.1", 19050, "a");
+  const u2 = torMod.torUrl("127.0.0.1", 19050, "b");
+  assert.match(u1, /^socks5h:\/\/ocu_a_[0-9a-f]+:[0-9a-f]+@127\.0\.0\.1:19050$/);
+  assert.notEqual(u1, u2);
+
+  // Mock Tor ControlPort server with CookieAuthentication
+  const sb = makeSandbox();
+  const cookieFile = path.join(sb.root, "control_auth_cookie");
+  const cookieBytes = Buffer.from("0123456789abcdef0123456789abcdef", "hex");
+  fs.writeFileSync(cookieFile, cookieBytes);
+
+  const seenCommands = [];
+  const ctrl = net.createServer((sock) => {
+    let buf = "";
+    sock.on("data", (chunk) => {
+      buf += chunk.toString("utf8");
+      while (buf.includes("\n")) {
+        const idx = buf.indexOf("\n");
+        const line = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 1);
+        seenCommands.push(line);
+        if (line.startsWith("AUTHENTICATE ")) {
+          const sent = line.slice("AUTHENTICATE ".length);
+          sock.write(sent === cookieBytes.toString("hex") ? "250 OK\r\n" : "515 Bad auth\r\n");
+        } else if (line === "SIGNAL NEWNYM") {
+          sock.write("250 OK\r\n");
+        } else if (line === "GETINFO status/bootstrap-phase") {
+          sock.write('250-status/bootstrap-phase=NOTICE BOOTSTRAP PROGRESS=100 TAG=done SUMMARY="Done"\r\n250 OK\r\n');
+        } else if (line === "QUIT") {
+          sock.end("250 closing connection\r\n");
+        }
+      }
+    });
+  });
+  await new Promise((r) => ctrl.listen(0, "127.0.0.1", r));
+
+  try {
+    const port = ctrl.address().port;
+    const boot = await torMod.getBootstrapProgress(port, cookieFile);
+    assert.equal(boot.progress, 100);
+    assert.equal(boot.summary, "Done");
+
+    const signaled = await torMod.sendNewnym(port, cookieFile);
+    assert.equal(signaled, true);
+    assert.ok(seenCommands.includes("SIGNAL NEWNYM"));
+
+    // reset --dry when ipMode === "tor"
+    fs.writeFileSync(path.join(sb.xdgCfg, "opencode", "unlimited.json"), JSON.stringify({
+      ipMode: "tor",
+      proxy: "socks5h://ocu_test:pass@127.0.0.1:19050",
+    }));
+    const res = child_process.spawnSync(process.execPath, [CLI, "reset", "--dry"], {
+      env: sb.env, encoding: "utf8",
+    });
+    assert.equal(res.status, 0);
+    assert.ok(res.stdout.includes("would rotate tor exit circuit"), res.stdout);
+  } finally {
+    await new Promise((r) => ctrl.close(r));
+    fs.rmSync(sb.root, { recursive: true, force: true });
+  }
+});

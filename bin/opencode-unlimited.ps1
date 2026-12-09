@@ -21,6 +21,7 @@ $script:InfoFile = Join-Path $script:ConfigDir "unlimited-info.json"
 $script:PluginDir = Join-Path $script:ConfigDir "plugins"
 $script:PluginFile = Join-Path $script:PluginDir "unlimited-shield.js"
 $script:PidFile = Join-Path $script:ConfigDir "unlimited-bridge.pid"
+$script:BridgeUpstreamFile = Join-Path $script:ConfigDir "unlimited-bridge.upstream"
 $script:LogFile = Join-Path $script:ConfigDir "unlimited-bridge.log"
 $script:IpCacheFile = Join-Path $script:ConfigDir "unlimited-ip.json"
 $script:Gateway = "https://opencode.ai/inference/openai/v1/chat/completions"
@@ -177,7 +178,8 @@ function Get-EgressIp([string]$ProxyUrl, [switch]$Force) {
     $ip = "unavailable"
     $curl = Get-Curl
     if ($curl) {
-        $curlArgs = @("-s", "--max-time", "8")
+        $maxTime = if ($ProxyUrl) { "15" } else { "8" }
+        $curlArgs = @("-s", "--max-time", $maxTime)
         if ($ProxyUrl) { $curlArgs += @("--proxy", $ProxyUrl) }
         $curlArgs += $script:TraceUrl
         $out = Invoke-Curl $curlArgs
@@ -187,7 +189,7 @@ function Get-EgressIp([string]$ProxyUrl, [switch]$Force) {
             }
         }
     }
-    if ($ip -eq "unavailable") {
+    if (-not $ProxyUrl -and $ip -eq "unavailable") {
         $result = Invoke-WebRequestRaw "GET" $script:TraceUrl $null $ProxyUrl
         if ($result.Status -eq 200) {
             foreach ($line in ($result.Body -split "`n")) {
@@ -485,8 +487,14 @@ function Get-BridgePid {
 function Start-Bridge($cfg) {
     $bridgePid = Get-BridgePid
     if ($bridgePid -gt 0 -and (Get-Process -Id $bridgePid -ErrorAction SilentlyContinue)) {
-        Write-Info "bridge already running (pid $bridgePid)"
-        return $true
+        $activeUpstream = (Read-TextFile $script:BridgeUpstreamFile)
+        if ($activeUpstream) { $activeUpstream = $activeUpstream.Trim() }
+        if ($activeUpstream -eq $cfg.proxy) {
+            Write-Info "bridge already running (pid $bridgePid)"
+            return $true
+        }
+        Stop-Bridge
+        Start-Sleep -Milliseconds 200
     }
     $node = Get-Command node -ErrorAction SilentlyContinue
     if (-not $node) { Write-Bad "node not found on PATH, bridge cannot start"; return $false }
@@ -494,6 +502,7 @@ function Start-Bridge($cfg) {
     $argList = @($script:BridgeJs, "--listen", ("127.0.0.1:" + $cfg.bridgePort), "--upstream", $cfg.proxy, "--log", $script:LogFile)
     $proc = Start-Process -FilePath $node.Source -ArgumentList $argList -WindowStyle Hidden -PassThru
     Write-TextFile $script:PidFile ([string]$proc.Id)
+    Write-TextFile $script:BridgeUpstreamFile ([string]$cfg.proxy)
     Start-Sleep -Milliseconds 800
     if (Get-Process -Id $proc.Id -ErrorAction SilentlyContinue) {
         Write-Ok ("bridge up on 127.0.0.1:" + $cfg.bridgePort + " -> " + $cfg.proxy)
@@ -513,12 +522,13 @@ function Stop-Bridge {
         }
     }
     Remove-Item $script:PidFile -Force -ErrorAction SilentlyContinue
+    Remove-Item $script:BridgeUpstreamFile -Force -ErrorAction SilentlyContinue
 }
 
 function Test-Upstream([string]$ProxyUrl) {
     $curl = Get-Curl
     if (-not $curl) { return $true }
-    $out = Invoke-Curl @("-s", "--max-time", "10", "--proxy", $ProxyUrl, $script:TraceUrl)
+    $out = Invoke-Curl @("-s", "--max-time", "15", "--proxy", $ProxyUrl, $script:TraceUrl)
     if ($out -and $out -match "ip=") { return $true }
     return $false
 }
@@ -535,6 +545,11 @@ function Get-ProxyPool($cfg) {
 }
 
 function Invoke-EgressRotation($cfg, [string]$AvoidIp, [switch]$Dry) {
+    if ($cfg.ipMode -eq "tor") {
+        if ($Dry) { Write-Info "would rotate tor exit circuit"; return }
+        Rotate-TorRoute $cfg $AvoidIp | Out-Null
+        return
+    }
     $pool = @(Get-ProxyPool $cfg)
     if (-not $pool.Count) {
         if ($cfg.proxy) {
@@ -1524,6 +1539,101 @@ function Cmd-Warp {
     }
 }
 
+function Invoke-TorHelper([string]$Action) {
+    $helper = Join-Path $script:Root "lib\tor.js"
+    if (-not (Test-Path $helper)) { return $null }
+    $raw = Invoke-NodeHelper $helper @($Action)
+    if (-not $raw) { return $null }
+    try { return ($raw | ConvertFrom-Json) } catch { return $null }
+}
+
+function Rotate-TorRoute($cfg, [string]$AvoidIp) {
+    $egressHelper = Join-Path $script:Root "lib\egress.js"
+    for ($attempt = 1; $attempt -le 5; $attempt++) {
+        $data = Invoke-TorHelper $(if ($attempt -eq 1) { "newnym" } else { "ensure" })
+        if (-not $data -or -not $data.running) { $data = Invoke-TorHelper "ensure" }
+        if (-not $data -or -not $data.url) {
+            Write-Bad $(if ($data -and $data.error) { [string]$data.error } else { "tor failed to start" })
+            return $false
+        }
+        $cfg.proxy = [string]$data.url
+        $cfg.ipMode = "tor"
+        Save-Config $cfg
+        if (-not (Apply-Proxy $cfg)) { Start-Sleep -Seconds 1; continue }
+        Restart-Service
+        Start-Sleep -Milliseconds 800
+        $ip = Get-EgressIp $cfg.proxy -Force
+        if (-not $ip -or $ip -eq "unavailable") { Write-Warn2 ("tor exit ip unavailable (attempt " + $attempt + "/5)"); continue }
+        if ($AvoidIp -and $ip -eq $AvoidIp) { Write-Warn2 ("same tor exit ip: " + $ip + ", rotating circuit"); continue }
+        if (Test-Path $egressHelper) {
+            $chkRaw = Invoke-NodeHelper $egressHelper @("check", $ip)
+            $chk = $null
+            try { $chk = $chkRaw | ConvertFrom-Json } catch {}
+            if ($chk -and $chk.spent) { Write-Warn2 ("tor exit ip " + $ip + " already spent today, rotating"); continue }
+        }
+        Write-Ok ("tor egress -> " + $ip)
+        return $true
+    }
+    Write-Warn2 "could not verify a fresh tor exit ip; try: opencode-unlimited tor rotate"
+    return $false
+}
+
+function Cmd-Tor {
+    $cfg = Get-Config
+    $sub = if ($Rest.Count -ge 1) { $Rest[0].ToLowerInvariant() } else { "status" }
+    switch ($sub) {
+        "on" {
+            Write-Info "starting tor (first bootstrap can take up to 45s)..."
+            $data = Invoke-TorHelper "ensure"
+            if (-not $data -or -not $data.url) {
+                Write-Bad $(if ($data -and $data.error) { [string]$data.error } else { "tor binary not found or failed to start" })
+                return
+            }
+            $cfg.proxy = [string]$data.url
+            $cfg.ipMode = "tor"
+            if (-not (Apply-Proxy $cfg)) {
+                $cfg.proxy = ""
+                $cfg.ipMode = "manual"
+                Save-Config $cfg
+                return
+            }
+            Save-Config $cfg
+            Restart-Service
+            Start-Sleep -Milliseconds 800
+            $ip = Get-EgressIp $cfg.proxy -Force
+            Write-Ok ("tor mode on (" + $data.mode + " 127.0.0.1:" + $data.socksPort + ") -> " + $ip)
+        }
+        "off" {
+            Stop-Bridge
+            $res = Invoke-TorHelper "stop"
+            if ($res -and $res.stopped) { Write-Ok "managed tor stopped" }
+            $cfg.proxy = ""
+            $cfg.ipMode = "manual"
+            Save-Config $cfg
+            Apply-Proxy $cfg | Out-Null
+            Restart-Service
+            Write-Ok "tor mode off, direct egress"
+        }
+        "rotate" {
+            $before = if ($cfg.ipMode -eq "tor") { Get-EgressIp $cfg.proxy -Force } else { "" }
+            if ($before -eq "unavailable") { $before = "" }
+            Rotate-TorRoute $cfg $before | Out-Null
+        }
+        default {
+            $st = Invoke-TorHelper "status"
+            Write-Step "==> tor status"
+            if ($st) {
+                Write-Info ("binary     : " + $(if ($st.binary) { $st.binary } else { "not found (" + $st.installHint + ")" }))
+                Write-Info ("daemon     : " + $(if ($st.running) { $st.mode + " (127.0.0.1:" + $st.socksPort + ")" } else { "stopped" }))
+            }
+            Write-Info ("ipMode     : " + $cfg.ipMode)
+            if ($cfg.ipMode -eq "tor" -and $cfg.proxy) {
+                Write-Info ("egress ip  : " + (Get-EgressIp $cfg.proxy))
+            }
+        }
+    }
+}
+
 function Cmd-Run {
     if ($Rest.Count -eq 0) { Write-Bad "usage: opencode-unlimited run <opencode args>"; return }
     $oc = Resolve-OpenCode
@@ -1538,7 +1648,9 @@ function Cmd-Run {
             if (Test-Path $idHelper) { Invoke-NodeHelper $idHelper @("rotate") | Out-Null }
             $cfg = Get-Config
             $pool = @(Get-ProxyPool $cfg)
-            if ($pool.Count -gt 0) {
+            if ($cfg.ipMode -eq "tor") {
+                Rotate-TorRoute $cfg $hitIp | Out-Null
+            } elseif ($pool.Count -gt 0) {
                 Invoke-EgressRotation $cfg $hitIp
             } elseif ($cfg.proxy) {
                 Apply-Proxy $cfg
@@ -1611,6 +1723,7 @@ function Cmd-Doctor {
 function Cmd-Uninstall {
     Write-Step "==> uninstalling opencode-unlimited"
     Stop-Bridge
+    Invoke-TorHelper "cleanup" | Out-Null
     Set-PluginEnabled $false
     Remove-Item $script:PluginFile -Force -ErrorAction SilentlyContinue
     Remove-Item ($script:PluginFile + ".disabled") -Force -ErrorAction SilentlyContinue
@@ -1642,6 +1755,7 @@ function Cmd-Uninstall {
     Remove-Item $script:StateFile -Force -ErrorAction SilentlyContinue
     Remove-Item $script:InfoFile -Force -ErrorAction SilentlyContinue
     Remove-Item $script:PidFile -Force -ErrorAction SilentlyContinue
+    Remove-Item $script:BridgeUpstreamFile -Force -ErrorAction SilentlyContinue
     Remove-Item $script:LogFile -Force -ErrorAction SilentlyContinue
     Remove-Item $script:IpCacheFile -Force -ErrorAction SilentlyContinue
     Remove-Item (Join-Path $script:ConfigDir "unlimited-identity.json") -Force -ErrorAction SilentlyContinue
@@ -1688,6 +1802,7 @@ function Cmd-Help {
     Write-Info "proxy pool add <url> queue proxies for reset to cycle through"
     Write-Info "proxy pool clear     empty the pool, upstream left as is"
     Write-Info "proxy next           jump to the next pooled proxy now"
+    Write-Info "tor on|off|rotate    onion routing via local Tor (no VPN needed)"
     Write-Info "warp on|off|rotate   Cloudflare WARP path (optional)"
     Write-Info "run <args...>        run opencode, rotate on free-limit"
     Write-Info "uninstall            remove plugin, slash commands, state"
@@ -1711,6 +1826,7 @@ switch ($Command.ToLowerInvariant()) {
     "on" { Cmd-On }
     "off" { Cmd-Off }
     "proxy" { Cmd-Proxy }
+    "tor" { Cmd-Tor }
     "warp" { Cmd-Warp }
     "run" { Cmd-Run }
     "doctor" { Cmd-Doctor }

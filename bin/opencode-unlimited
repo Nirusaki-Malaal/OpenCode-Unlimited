@@ -12,6 +12,7 @@ const identity = require("../lib/identity.js");
 const egress = require("../lib/egress.js");
 const sessionReid = require("../lib/session-reid.js");
 const modelSwitch = require("../lib/model-switch.js");
+const torMod = require("../lib/tor.js");
 
 const TOOL_VERSION = "1.0.2";
 const DEFAULT_MODEL = "deepseek-v4.1-flash-free";
@@ -30,6 +31,7 @@ const infoFile = path.join(configDir, "unlimited-info.json");
 const pluginDir = path.join(configDir, "plugins");
 const pluginFile = path.join(pluginDir, "unlimited-shield.js");
 const pidFile = path.join(configDir, "unlimited-bridge.pid");
+const bridgeUpstreamFile = path.join(configDir, "unlimited-bridge.upstream");
 const logFile = path.join(configDir, "unlimited-bridge.log");
 const ipCacheFile = path.join(configDir, "unlimited-ip.json");
 const bridgeJs = path.join(rootDir, "lib", "proxy-bridge.js");
@@ -171,7 +173,8 @@ async function getEgressIp(proxyUrl = "", force = false) {
   const curl = getCurl();
   if (curl) {
     try {
-      const args = ["-s", "--max-time", "8"];
+      const maxTime = proxyUrl ? "15" : "8";
+      const args = ["-s", "--max-time", maxTime];
       if (proxyUrl) args.push("--proxy", proxyUrl);
       args.push(TRACE_URL);
       const out = child_process.execFileSync(curl, args, { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
@@ -185,7 +188,7 @@ async function getEgressIp(proxyUrl = "", force = false) {
     } catch {}
   }
 
-  if (ip === "unavailable") {
+  if (!proxyUrl && ip === "unavailable") {
     try {
       const res = await fetch(TRACE_URL, { signal: AbortSignal.timeout(8000) });
       if (res.ok) {
@@ -301,8 +304,14 @@ function getBridgePid() {
 function startBridge(cfg) {
   const existing = getBridgePid();
   if (existing > 0) {
-    info(`bridge already running (pid ${existing})`);
-    return true;
+    let activeUpstream = "";
+    try { activeUpstream = fs.readFileSync(bridgeUpstreamFile, "utf8").trim(); } catch {}
+    if (activeUpstream === cfg.proxy) {
+      info(`bridge already running (pid ${existing})`);
+      return true;
+    }
+    stopBridge();
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
   }
   if (!fs.existsSync(bridgeJs)) {
     bad(`bridge script missing: ${bridgeJs}`);
@@ -319,6 +328,7 @@ function startBridge(cfg) {
       stdio: ["ignore", logFd, logFd],
     });
     fs.writeFileSync(pidFile, String(child.pid), "utf8");
+    fs.writeFileSync(bridgeUpstreamFile, String(cfg.proxy || ""), "utf8");
     child.unref();
     fs.closeSync(logFd);
 
@@ -350,13 +360,16 @@ function stopBridge() {
   if (fs.existsSync(pidFile)) {
     try { fs.unlinkSync(pidFile); } catch {}
   }
+  if (fs.existsSync(bridgeUpstreamFile)) {
+    try { fs.unlinkSync(bridgeUpstreamFile); } catch {}
+  }
 }
 
 function testUpstream(proxyUrl) {
   const curl = getCurl();
   if (!curl) return true;
   try {
-    const out = child_process.execFileSync(curl, ["-s", "--max-time", "10", "--proxy", proxyUrl, TRACE_URL], {
+    const out = child_process.execFileSync(curl, ["-s", "--max-time", "15", "--proxy", proxyUrl, TRACE_URL], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
     });
@@ -401,6 +414,14 @@ function applyProxy(cfg) {
 }
 
 async function invokeEgressRotation(cfg, avoidIp = "", dry = false) {
+  if (cfg.ipMode === "tor") {
+    if (dry) {
+      info("would rotate tor exit circuit");
+      return;
+    }
+    await rotateTorRoute(cfg, avoidIp);
+    return;
+  }
   const pool = Array.isArray(cfg.proxyPool) ? cfg.proxyPool.filter((p) => /^(socks5h?|https?):\/\//i.test(p)) : [];
   if (!pool.length) {
     if (cfg.proxy) {
@@ -676,6 +697,7 @@ function cmdHelp() {
   info("proxy pool add <url> queue proxies for reset to cycle through");
   info("proxy pool clear     empty the pool, upstream left as is");
   info("proxy next           jump to the next pooled proxy now");
+  info("tor on|off|rotate    onion routing via local Tor (no VPN needed)");
   info("warp on|off|rotate   Cloudflare WARP path (optional)");
   info("run <args...>        run opencode, rotate on free-limit");
   info("uninstall            remove plugin, slash commands, state");
@@ -726,6 +748,7 @@ function cmdInstall(args = []) {
 function cmdUninstall() {
   step("==> uninstalling opencode-unlimited");
   stopBridge();
+  torMod.cleanup();
   setPluginEnabled(false);
   try { if (fs.existsSync(pluginFile)) fs.unlinkSync(pluginFile); } catch {}
   try { if (fs.existsSync(pluginFile + ".disabled")) fs.unlinkSync(pluginFile + ".disabled"); } catch {}
@@ -737,7 +760,7 @@ function cmdUninstall() {
   setServiceEnv("ALL_PROXY", "");
   ok("service proxy cleared");
 
-  for (const f of [stateFile, infoFile, pidFile, logFile, ipCacheFile, identity.STATE_FILE, identity.SHIM_GUID_FILE, egress.STATE_FILE]) {
+  for (const f of [stateFile, infoFile, pidFile, bridgeUpstreamFile, logFile, ipCacheFile, identity.STATE_FILE, identity.SHIM_GUID_FILE, egress.STATE_FILE]) {
     try { if (f && fs.existsSync(f)) fs.unlinkSync(f); } catch {}
   }
   const fishConf = path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config"), "fish", "conf.d", "opencode-unlimited.fish");
@@ -1369,6 +1392,125 @@ function getWarpCli() {
   }
 }
 
+async function ensureTorReady() {
+  const existing = await torMod.detectRunning();
+  if (existing.running) return existing;
+  const bin = torMod.findTorBinary();
+  if (!bin) {
+    bad("tor binary not found");
+    info(torMod.installHint());
+    return null;
+  }
+  info("starting tor (first bootstrap can take up to 45s)...");
+  try {
+    const state = await torMod.startManaged({
+      onProgress: (b) => info(`tor bootstrap: ${b.progress}% (${b.summary || "connecting"})`),
+    });
+    ok(`tor ready (${state.mode}, socks5 127.0.0.1:${state.socksPort})`);
+    return state;
+  } catch (err) {
+    bad(`tor failed to start: ${err.message}`);
+    return null;
+  }
+}
+
+async function rotateTorRoute(cfg, avoidIp = "") {
+  const state = await ensureTorReady();
+  if (!state) return false;
+  if (state.controlPort) {
+    await torMod.sendNewnym(state.controlPort, state.cookieFile);
+  }
+  for (let attempt = 1; attempt <= 5; attempt++) {
+    const url = torMod.torUrl(state.host, state.socksPort, `r${attempt}`);
+    cfg.proxy = url;
+    cfg.ipMode = "tor";
+    saveConfig(cfg);
+    if (!applyProxy(cfg)) {
+      await new Promise((r) => setTimeout(r, 1000));
+      continue;
+    }
+    restartService();
+    await new Promise((r) => setTimeout(r, 800));
+    const ip = await getEgressIp(url, true);
+    if (!ip || ip === "unavailable") {
+      warn(`tor exit ip unavailable (attempt ${attempt}/5), retrying`);
+      continue;
+    }
+    if (avoidIp && ip === avoidIp) {
+      warn(`same tor exit ip: ${ip} (attempt ${attempt}/5), rotating circuit`);
+      if (state.controlPort) await torMod.sendNewnym(state.controlPort, state.cookieFile);
+      continue;
+    }
+    const check = egress.check({ ip });
+    if (check && check.spent) {
+      warn(`tor exit ip ${ip} already spent today (attempt ${attempt}/5), rotating circuit`);
+      if (state.controlPort) await torMod.sendNewnym(state.controlPort, state.cookieFile);
+      continue;
+    }
+    ok(`tor egress -> ${ip}`);
+    return true;
+  }
+  warn("could not verify a fresh tor exit ip; try running: opencode-unlimited tor rotate");
+  return false;
+}
+
+async function cmdTor(args = []) {
+  const cfg = getConfig();
+  const sub = (args[0] || "status").toLowerCase();
+  switch (sub) {
+    case "on": {
+      const state = await ensureTorReady();
+      if (!state) return;
+      const url = torMod.torUrl(state.host, state.socksPort, "on");
+      cfg.proxy = url;
+      cfg.ipMode = "tor";
+      if (!applyProxy(cfg)) {
+        cfg.proxy = "";
+        cfg.ipMode = "manual";
+        saveConfig(cfg);
+        return;
+      }
+      saveConfig(cfg);
+      restartService();
+      await new Promise((r) => setTimeout(r, 800));
+      const ip = await getEgressIp(url, true);
+      ok(`tor mode on (${state.mode} 127.0.0.1:${state.socksPort}) -> ${ip}`);
+      break;
+    }
+    case "off": {
+      stopBridge();
+      const stopped = torMod.stopManaged();
+      if (stopped) ok("managed tor stopped");
+      cfg.proxy = "";
+      cfg.ipMode = "manual";
+      saveConfig(cfg);
+      applyProxy(cfg);
+      restartService();
+      ok("tor mode off, direct egress");
+      break;
+    }
+    case "rotate": {
+      const before = cfg.ipMode === "tor" ? await getEgressIp(cfg.proxy, true) : "";
+      await rotateTorRoute(cfg, before === "unavailable" ? "" : before);
+      break;
+    }
+    default: {
+      const st = await torMod.status();
+      step("==> tor status");
+      info(`binary     : ${st.binary || "not found (" + st.installHint + ")"}`);
+      info(`daemon     : ${st.running ? `${st.mode} (127.0.0.1:${st.socksPort})` : "stopped"}`);
+      if (st.bootstrap && st.bootstrap.progress) {
+        info(`bootstrap  : ${st.bootstrap.progress}%`);
+      }
+      info(`ipMode     : ${cfg.ipMode}`);
+      if (cfg.ipMode === "tor" && cfg.proxy) {
+        info(`egress ip  : ${await getEgressIp(cfg.proxy)}`);
+      }
+      break;
+    }
+  }
+}
+
 async function cmdWarp(args = []) {
   const warp = getWarpCli();
   if (!warp) {
@@ -1466,7 +1608,9 @@ async function cmdRun(args = []) {
       const ip = await getEgressIp(cfg.proxy, true);
       if (ip && ip !== "unavailable") egress.record({ ip, status: 429, retryAfter: 0 });
       identity.rotate();
-      if (Array.isArray(cfg.proxyPool) && cfg.proxyPool.length > 0) {
+      if (cfg.ipMode === "tor") {
+        await rotateTorRoute(cfg, ip === "unavailable" ? "" : ip);
+      } else if (Array.isArray(cfg.proxyPool) && cfg.proxyPool.length > 0) {
         await invokeEgressRotation(cfg, ip === "unavailable" ? "" : ip);
       } else if (cfg.proxy) {
         applyProxy(cfg);
@@ -1528,6 +1672,8 @@ async function cmdStatus() {
   }
   const warp = getWarpCli();
   info(`warp-cli   : ${warp || "not installed (optional)"}`);
+  const torState = await torMod.status();
+  info(`tor        : ${torState.running ? `${torState.mode} (127.0.0.1:${torState.socksPort})` : torState.installed ? "installed (stopped)" : "not installed (optional)"}`);
 
   step("");
   step("egress ledger");
@@ -1631,6 +1777,9 @@ async function main() {
       break;
     case "proxy":
       await cmdProxy(rest);
+      break;
+    case "tor":
+      await cmdTor(rest);
       break;
     case "warp":
       await cmdWarp(rest);

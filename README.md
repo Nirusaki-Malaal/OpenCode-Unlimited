@@ -36,7 +36,8 @@ Restart your terminal after installation so `opencode-unlimited` is available on
 ### Requirements
 - **Node.js 22.5+** (uses Node's native SQLite engine `node:sqlite`)
 - **OpenCode CLI**
-- Zero external package dependencies
+- **Tor** (optional, required only for `opencode-unlimited tor`)
+- Zero external npm dependencies
 
 ---
 
@@ -51,6 +52,7 @@ Follow these steps:
 
 1. **Close OpenCode**: Exit the desktop app, TUI, and `opencode serve` if active.
 2. **Change your IP**:
+   - Use built-in Tor onion routing (no VPN or hotspot needed): `opencode-unlimited tor on` (and `opencode-unlimited tor rotate` or `reset`).
    - Reconnect your VPN to a different server location.
    - Toggle phone hotspot.
    - Power-cycle your router for a new ISP lease.
@@ -99,6 +101,7 @@ Follow these steps:
 | `opencode-unlimited proxy off` | Restore direct connection |
 | `opencode-unlimited proxy pool add <url>` | Add a proxy to the auto-rotation pool |
 | `opencode-unlimited proxy next` | Rotate to next pooled proxy immediately |
+| `opencode-unlimited tor on\|off\|rotate\|status` | Route OpenCode through Tor onion routing and rotate exit circuits |
 | `opencode-unlimited warp on\|off\|rotate` | Manage Cloudflare WARP proxy routing |
 | `opencode-unlimited run <args...>` | Run OpenCode CLI with automatic rotation on limit hit |
 | `opencode-unlimited uninstall` | Cleanly remove slash commands, plugin, and state |
@@ -153,12 +156,39 @@ SOCKS5 proxies automatically connect through a lightweight local proxy bridge. P
 
 ---
 
+## Tor Mode (Onion Routing)
+
+Route OpenCode through Tor without a VPN or mobile hotspot:
+
+```bash
+# Start Tor routing (uses running Tor on 9050/9150, or launches a user-space tor daemon)
+opencode-unlimited tor on
+
+# Rotate to a fresh Tor exit IP (also runs automatically during `reset` and `run`)
+opencode-unlimited tor rotate
+
+# Check Tor status and current exit IP
+opencode-unlimited tor status
+
+# Stop Tor routing and restore direct egress
+opencode-unlimited tor off
+```
+
+When Tor mode is active:
+- **No root required**: If no system Tor daemon is running, `opencode-unlimited` launches a user-space `tor` process with an isolated `torrc` and data directory under `~/.config/opencode/tor-data`.
+- **Stream isolation + `NEWNYM`**: Each rotation sends `SIGNAL NEWNYM` (when `ControlPort` is available) and assigns fresh `IsolateSOCKSAuth` credentials so Tor builds a new exit circuit, skipping exit IPs already marked spent today.
+- **Automatic rotation**: `opencode-unlimited reset` and `opencode-unlimited run` automatically rotate Tor circuits when Tor mode is enabled.
+
+> Note: Tor exit nodes are public and shared—if an exit IP is already spent or rate-limited, run `opencode-unlimited tor rotate` to pick a fresh exit, or switch providers with `opencode-unlimited model`.
+
+---
+
 ## What `reset` Modifies
 
 1. **Virtual Device Identity**: Generates a local virtual device ID stored in `~/.config/opencode/unlimited-identity.json`. It never touches `/etc/machine-id` or system registries.
 2. **Stored Limit Errors**: Removes leftover `provider.free-limit` error records in OpenCode's SQLite database and restores session completion status.
 3. **Session IDs**: Re-indexes session IDs in the specified folder with full database transactional integrity. All chat histories and messages are preserved.
-4. **Egress Route**: Cycles to the next proxy in your pool if configured.
+4. **Egress Route**: Rotates your Tor exit circuit (if Tor mode is active) or cycles to the next proxy in your pool if configured.
 5. **Egress Ledger**: Queries and caches the active egress IP to verify network transition.
 6. **Database Integrity**: Verifies database constraints and fixes dangling references or duplicate project records.
 

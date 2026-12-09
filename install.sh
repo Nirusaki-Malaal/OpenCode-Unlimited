@@ -42,7 +42,8 @@ for file in \
   "$ROOT/lib/session-reid.js" \
   "$ROOT/lib/identity.js" \
   "$ROOT/lib/egress.js" \
-  "$ROOT/lib/model-switch.js"; do
+  "$ROOT/lib/model-switch.js" \
+  "$ROOT/lib/tor.js"; do
   if [ ! -f "$file" ]; then
     bad "missing required file: $file"
   fi
