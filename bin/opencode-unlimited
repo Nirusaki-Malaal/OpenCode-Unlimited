@@ -1575,7 +1575,11 @@ async function cmdWarp(args = []) {
 
 function runStreaming(exe, args) {
   return new Promise((resolve) => {
-    const child = child_process.spawn(exe, args, { stdio: ["inherit", "pipe", "pipe"] });
+    const useShell = process.platform === "win32" && /\.(cmd|bat)$/i.test(exe);
+    const child = child_process.spawn(exe, args, {
+      stdio: ["inherit", "pipe", "pipe"],
+      shell: useShell,
+    });
     let combined = "";
     child.stdout.on("data", (chunk) => {
       process.stdout.write(chunk);

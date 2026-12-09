@@ -16,8 +16,11 @@ jobs:
         with:
           node-version: '22'
 
-      - name: syntax check
+      - name: syntax and unit tests
         run: npm test
+
+      - name: stress tests
+        run: npm run test:stress
 
       - name: cli smoke test
         run: |
@@ -26,15 +29,56 @@ jobs:
           ./bin/opencode-unlimited version
           ./bin/opencode-unlimited doctor
           ./bin/opencode-unlimited identity show
+          ./bin/opencode-unlimited tor status
+
+  check-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: setup node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: syntax and unit tests
+        run: npm test
+
+      - name: stress tests
+        run: npm run test:stress
+
+      - name: macos install and cli smoke test
+        run: |
+          chmod +x bin/opencode-unlimited install.sh
+          FAKE_HOME="$(mktemp -d)"
+          HOME="$FAKE_HOME" XDG_CONFIG_HOME="$FAKE_HOME/.config" XDG_DATA_HOME="$FAKE_HOME/.local/share" SHELL="/bin/zsh" ./install.sh
+          test -f "$FAKE_HOME/.zshrc"
+          test -f "$FAKE_HOME/.bash_profile"
+          test -L "$FAKE_HOME/.local/bin/opencode-unlimited"
+          HOME="$FAKE_HOME" XDG_CONFIG_HOME="$FAKE_HOME/.config" XDG_DATA_HOME="$FAKE_HOME/.local/share" "$FAKE_HOME/.local/bin/opencode-unlimited" help
+          HOME="$FAKE_HOME" XDG_CONFIG_HOME="$FAKE_HOME/.config" XDG_DATA_HOME="$FAKE_HOME/.local/share" "$FAKE_HOME/.local/bin/opencode-unlimited" version
+          HOME="$FAKE_HOME" XDG_CONFIG_HOME="$FAKE_HOME/.config" XDG_DATA_HOME="$FAKE_HOME/.local/share" "$FAKE_HOME/.local/bin/opencode-unlimited" doctor
+          HOME="$FAKE_HOME" XDG_CONFIG_HOME="$FAKE_HOME/.config" XDG_DATA_HOME="$FAKE_HOME/.local/share" "$FAKE_HOME/.local/bin/opencode-unlimited" tor status
+          HOME="$FAKE_HOME" XDG_CONFIG_HOME="$FAKE_HOME/.config" XDG_DATA_HOME="$FAKE_HOME/.local/share" "$FAKE_HOME/.local/bin/opencode-unlimited" uninstall
+          rm -rf "$FAKE_HOME"
 
   check-windows:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: node syntax
+      - name: setup node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: node syntax and unit tests
         shell: pwsh
         run: npm test
+
+      - name: stress tests
+        shell: pwsh
+        run: npm run test:stress
 
       - name: powershell syntax
         shell: pwsh
