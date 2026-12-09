@@ -101,9 +101,13 @@ function makeSandbox() {
 test("install.sh registers PATH for fish, zsh, bash, and ~/.local/bin symlink (Issue #1)", { skip: process.platform === "win32" }, () => {
   const sb = makeSandbox();
   try {
+    const fakeBin = path.join(sb.root, "fakebin");
+    fs.mkdirSync(fakeBin, { recursive: true });
+    fs.writeFileSync(path.join(fakeBin, "zsh"), "#!/bin/sh\nexit 0\n");
+    fs.chmodSync(path.join(fakeBin, "zsh"), 0o755);
     fs.mkdirSync(path.join(sb.xdgCfg, "fish"), { recursive: true });
     const res = child_process.spawnSync("bash", [path.join(REPO, "install.sh")], {
-      env: { ...sb.env, SHELL: "/opt/homebrew/bin/fish", PATH: `${path.dirname(process.execPath)}:/usr/bin:/bin` },
+      env: { ...sb.env, SHELL: "/opt/homebrew/bin/fish", PATH: `${path.dirname(process.execPath)}:${fakeBin}:/usr/bin:/bin` },
       encoding: "utf8",
     });
     assert.equal(res.status, 0, res.stderr || res.stdout);
