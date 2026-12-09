@@ -5,6 +5,7 @@ const net = require("node:net");
 const os = require("node:os");
 const path = require("node:path");
 const child_process = require("node:child_process");
+const { pathToFileURL } = require("node:url");
 const { DatabaseSync } = require("node:sqlite");
 
 const REPO = path.resolve(__dirname, "..");
@@ -97,12 +98,12 @@ function makeSandbox() {
   return { root, home, xdgCfg, xdgData, xdgCache, dbPath, projA, projB, env };
 }
 
-test("install.sh registers PATH for fish, zsh, bash, and ~/.local/bin symlink (Issue #1)", () => {
+test("install.sh registers PATH for fish, zsh, bash, and ~/.local/bin symlink (Issue #1)", { skip: process.platform === "win32" }, () => {
   const sb = makeSandbox();
   try {
     fs.mkdirSync(path.join(sb.xdgCfg, "fish"), { recursive: true });
     const res = child_process.spawnSync("bash", [path.join(REPO, "install.sh")], {
-      env: { ...sb.env, SHELL: "/opt/homebrew/bin/fish", PATH: "/usr/bin:/bin" },
+      env: { ...sb.env, SHELL: "/opt/homebrew/bin/fish", PATH: `${path.dirname(process.execPath)}:/usr/bin:/bin` },
       encoding: "utf8",
     });
     assert.equal(res.status, 0, res.stderr || res.stdout);
@@ -230,7 +231,8 @@ test("unlimited-shield plugin reads unlimited-identity.json and injects headers"
     const idMod = require(path.join(REPO, "lib", "identity.js"));
     const rot = idMod.rotate();
 
-    const plugin = (await import(path.join(REPO, "plugins", "unlimited-shield.js") + `?t=${Date.now()}`)).default;
+    const pluginUrl = pathToFileURL(path.join(REPO, "plugins", "unlimited-shield.js")).href + `?t=${Date.now()}`;
+    const plugin = (await import(pluginUrl)).default;
     const hooks = {};
     await plugin.setup({
       session: { hook: async (name, fn) => { hooks[name] = fn; } },
