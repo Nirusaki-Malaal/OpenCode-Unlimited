@@ -5,15 +5,17 @@ import { join } from "node:path"
 
 const IDENTITY_PATHS = [
   process.env.OPENCODE_UNLIMITED_IDENTITY || "",
-  join(homedir(), ".config", "opencode", "identity.json"),
+  process.env.XDG_CONFIG_HOME ? join(process.env.XDG_CONFIG_HOME, "opencode", "unlimited-identity.json") : "",
+  join(homedir(), ".config", "opencode", "unlimited-identity.json"),
   process.env.XDG_CONFIG_HOME ? join(process.env.XDG_CONFIG_HOME, "opencode", "identity.json") : "",
+  join(homedir(), ".config", "opencode", "identity.json"),
   join(homedir(), ".opencode", "identity.json"),
 ].filter(Boolean)
 
 const STATE_PATHS = [
   process.env.OPENCODE_UNLIMITED_STATE || "",
-  join(homedir(), ".config", "opencode", "unlimited.json"),
   process.env.XDG_CONFIG_HOME ? join(process.env.XDG_CONFIG_HOME, "opencode", "unlimited.json") : "",
+  join(homedir(), ".config", "opencode", "unlimited.json"),
 ].filter(Boolean)
 
 const PROJECT_ID_RE = /^[0-9a-f]{40}$/
@@ -27,6 +29,7 @@ const SESSION_HEADERS = [
 ]
 
 let identityId = null
+let identityDeviceId = null
 let identityPath = null
 let identityMtime = 0
 let identityStat = 0
@@ -68,13 +71,21 @@ function readIdentity() {
     } catch {
       continue
     }
-    const raw = typeof parsed?.projectId === "string" ? parsed.projectId.trim().toLowerCase() : ""
-    if (!PROJECT_ID_RE.test(raw)) continue
+    const rawProject = typeof parsed?.projectId === "string" ? parsed.projectId.trim().toLowerCase() : ""
+    const rawDevice = typeof parsed?.deviceId === "string" ? parsed.deviceId.trim().toLowerCase() : ""
+    let resolved = ""
+    if (PROJECT_ID_RE.test(rawProject)) {
+      resolved = rawProject
+    } else if (rawDevice) {
+      resolved = createHash("sha256").update(rawDevice).digest("hex").slice(0, 40)
+    }
+    if (!resolved) continue
 
-    identityId = raw
+    identityId = resolved
+    identityDeviceId = rawDevice || null
     identityPath = file
     identityMtime = stat.mtimeMs
-    return raw
+    return resolved
   }
   return null
 }
@@ -123,9 +134,9 @@ function currentState() {
   }
 }
 
-function syntheticAffinity(sessionID) {
+function syntheticAffinity(sessionID, salt) {
   const override = stateOverrides[sessionID]
-  const seed = typeof override === "string" && override.slice(0, 4) === "ses_" ? override : `${sessionID}\u0000${stateSalt}`
+  const seed = typeof override === "string" && override.slice(0, 4) === "ses_" ? override : `${sessionID}\u0000${salt}`
   const cached = affinityCache.get(seed)
   if (cached) return cached
   const digest = createHash("sha256").update(seed).digest("hex")
@@ -162,11 +173,13 @@ function applyHeaders(headers, sessionID, ctx) {
     } else {
       identityWarned = false
       setHeader(headers, "x-opencode-project", projectId)
+      if (identityDeviceId) setHeader(headers, "x-opencode-device-id", identityDeviceId)
     }
 
     currentState()
-    if (!stateEnabled || !stateSalt || !sessionID) return
-    const affinity = syntheticAffinity(sessionID)
+    const effectiveSalt = stateSalt || identityDeviceId || ""
+    if (!stateEnabled || !effectiveSalt || !sessionID) return
+    const affinity = syntheticAffinity(sessionID, effectiveSalt)
     for (const name of SESSION_HEADERS) setHeader(headers, name, affinity)
   } catch (error) {
     emit(ctx, "error", "header injection failed", { error: String(error) })
@@ -202,10 +215,11 @@ export default {
       emit(ctx, "warn", "http.request hook unavailable", { error: String(error) })
     }
 
+    const projectId = currentProjectId()
     readState()
     emit(ctx, "info", "unlimited-shield loaded", {
-      projectId: currentProjectId(),
-      affinity: stateEnabled && stateSalt ? "on" : "off",
+      projectId,
+      affinity: stateEnabled && (stateSalt || identityDeviceId) ? "on" : "off",
       hooks: registered,
     })
   },

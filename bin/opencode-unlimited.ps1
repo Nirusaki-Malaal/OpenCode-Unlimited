@@ -656,9 +656,11 @@ function Cmd-Install {
 }
 
 function Get-PathArg {
-    foreach ($item in $Rest) {
+    for ($i = 0; $i -lt $Rest.Count; $i++) {
+        $item = $Rest[$i]
         if (-not $item) { continue }
-        if ($item -eq "-Db" -or $item -eq "--db") { continue }
+        if ($item -eq "-Db" -or $item -eq "--db") { $i++; continue }
+        if ($item -match "^(-Db|--db)=") { continue }
         if ($item -match "^-") { continue }
         return $item
     }
@@ -787,15 +789,17 @@ function Cmd-Reset {
     if ($dry) {
         Write-Info ("ip now: " + $(if ($ipAfter) { $ipAfter } else { "unknown" }) + ", nothing recorded")
     } else {
-        $cfg.lastIp = $ipAfter
-        Save-Config $cfg
-        $egressHelper = Join-Path $script:Root "lib\egress.js"
-        if ((Test-Path $egressHelper) -and $ipAfter) {
-            $env:UNLIMITED_EGRESS_IP = $ipAfter
-            Invoke-NodeHelper $egressHelper @("record", "0", "0") | Out-Null
-            Remove-Item Env:\UNLIMITED_EGRESS_IP -ErrorAction SilentlyContinue
+        if ($ipAfter -and $ipAfter -ne "unavailable") {
+            $cfg.lastIp = $ipAfter
+            Save-Config $cfg
+            $egressHelper = Join-Path $script:Root "lib\egress.js"
+            if (Test-Path $egressHelper) {
+                $env:UNLIMITED_EGRESS_IP = $ipAfter
+                Invoke-NodeHelper $egressHelper @("record", "0", "0") | Out-Null
+                Remove-Item Env:\UNLIMITED_EGRESS_IP -ErrorAction SilentlyContinue
+            }
         }
-        if (-not $ipAfter) {
+        if (-not $ipAfter -or $ipAfter -eq "unavailable") {
             Write-Warn2 "egress ip unknown"
         } elseif ($ipAfter -eq $ipBefore) {
             Write-Warn2 ("ip unchanged: " + $ipAfter)
@@ -931,7 +935,7 @@ function Cmd-Identity {
 function Add-EgressRecord([int]$Status, [int]$RetryAfter) {
     $cfg = Get-Config
     $ip = Get-EgressIp $cfg.proxy -Force
-    if (-not $ip) { return "" }
+    if (-not $ip -or $ip -eq "unavailable") { return "" }
     $helper = Join-Path $script:Root "lib\egress.js"
     if (-not (Test-Path $helper)) { return $ip }
     $env:UNLIMITED_EGRESS_IP = $ip
@@ -988,21 +992,27 @@ function Cmd-Usage {
     Write-Step "==> free tier check"
     $ip = Get-EgressIp $cfg.proxy -Force
     Write-Info ("egress ip : " + $(if ($ip) { $ip } else { "unknown" }))
-    $cfg.lastIp = $ip
-    Save-Config $cfg
+    if ($ip -and $ip -ne "unavailable") {
+        $cfg.lastIp = $ip
+        Save-Config $cfg
+    }
 
     $helper = Join-Path $script:Root "lib\egress.js"
     $ledger = $null
+    $wantBlock = ""
     if (Test-Path $helper) {
         $raw = Invoke-NodeHelper $helper @("show")
         try { $ledger = $raw | ConvertFrom-Json } catch { $ledger = $null }
+        if ($ip -and $ip -ne "unavailable") {
+            $chkRaw = Invoke-NodeHelper $helper @("check", $ip)
+            try { $wantBlock = ([string]($chkRaw | ConvertFrom-Json).block) } catch { $wantBlock = "" }
+        }
     }
 
     $row = $null
-    if ($ledger -and $ip) {
-        $want = if ($ip -like "*:*") { ($ip -split ":")[0..3] -join ":" } else { $ip }
+    if ($ledger -and $wantBlock) {
         foreach ($item in @($ledger.blocks)) {
-            if ($item.block -like ($want + "*")) { $row = $item; break }
+            if ($item.block -eq $wantBlock) { $row = $item; break }
         }
     }
 
@@ -1050,7 +1060,8 @@ function Invoke-ReidPath([string]$Target, [switch]$Dry) {
     if (-not $db) { return $null }
     $helper = Join-Path $script:Root "lib\session-reid.js"
     if (-not (Test-Path $helper)) { return $null }
-    $cmdArgs = @($db, "reid-all", $Target)
+    $resolved = ConvertTo-DbPath $Target
+    $cmdArgs = @($db, "reid-all", $resolved)
     if ($Dry) { $cmdArgs += "--dry" }
     $raw = Invoke-NodeHelper $helper $cmdArgs
     $data = $null
@@ -1137,7 +1148,7 @@ function Get-RestArgs {
 function Test-ModelSpec([string]$Value) {
     if (-not $Value) { return $false }
     if ($Value -match "^[A-Za-z]:[\\/]") { return $false }
-    if ($Value -match "^ses_") { return $false }
+    if ($Value -match "^(\.|/|~|ses_)") { return $false }
     if ($Value -notmatch "/") { return $false }
     if (Test-Path -LiteralPath $Value) { return $false }
     return $true
@@ -1209,6 +1220,7 @@ function Cmd-Model {
         $target = $items[0]
         $spec = $items[1]
     }
+    if ($target -and ($target -notmatch "^ses_")) { $target = ConvertTo-DbPath $target }
 
     if (-not $spec) {
         $raw = Invoke-NodeHelper $helper @($db, "get", $target)
@@ -1259,7 +1271,7 @@ function Cmd-Sessions {
     if (-not (Test-Path $helper)) { Write-Bad ("missing helper: " + $helper); return }
     $target = Get-PathArg
     $cmdArgs = @($db, "list")
-    if ($target) { $cmdArgs += $target }
+    if ($target) { $cmdArgs += (ConvertTo-DbPath $target) }
     $raw = Invoke-NodeHelper $helper $cmdArgs
     $rows = @()
     try { $rows = @($raw | ConvertFrom-Json) } catch { $rows = @() }
@@ -1521,11 +1533,17 @@ function Cmd-Run {
         $code = $LASTEXITCODE
         if (Test-LimitOutput $out) {
             Write-Warn2 ("free limit hit (attempt " + $attempt + "/3)")
-            Add-EgressRecord 429 0 | Out-Null
+            $hitIp = Add-EgressRecord 429 0
             $idHelper = Join-Path $script:Root "lib\identity.js"
             if (Test-Path $idHelper) { Invoke-NodeHelper $idHelper @("rotate") | Out-Null }
             $cfg = Get-Config
-            if ($cfg.proxy) { Apply-Proxy $cfg; Restart-Service }
+            $pool = @(Get-ProxyPool $cfg)
+            if ($pool.Count -gt 0) {
+                Invoke-EgressRotation $cfg $hitIp
+            } elseif ($cfg.proxy) {
+                Apply-Proxy $cfg
+                Restart-Service
+            }
             Start-Sleep -Seconds 2
             $attempt++
             continue
@@ -1625,6 +1643,9 @@ function Cmd-Uninstall {
     Remove-Item $script:InfoFile -Force -ErrorAction SilentlyContinue
     Remove-Item $script:PidFile -Force -ErrorAction SilentlyContinue
     Remove-Item $script:LogFile -Force -ErrorAction SilentlyContinue
+    Remove-Item $script:IpCacheFile -Force -ErrorAction SilentlyContinue
+    Remove-Item (Join-Path $script:ConfigDir "unlimited-identity.json") -Force -ErrorAction SilentlyContinue
+    Remove-Item (Join-Path $script:ConfigDir "unlimited-egress.json") -Force -ErrorAction SilentlyContinue
     Write-Ok "state files removed"
     Write-Info ("repo and PATH entry kept, delete manually if you want: " + $script:Root)
 }

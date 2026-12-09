@@ -1,0 +1,434 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const net = require("node:net");
+const os = require("node:os");
+const path = require("node:path");
+const child_process = require("node:child_process");
+const { DatabaseSync } = require("node:sqlite");
+
+const REPO = path.resolve(__dirname, "..");
+const CLI = path.join(REPO, "bin", "opencode-unlimited");
+
+function makeSandbox() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ocu-test-"));
+  const home = path.join(root, "home");
+  const xdgCfg = path.join(root, "xdg_cfg");
+  const xdgData = path.join(root, "xdg_data");
+  const xdgCache = path.join(root, "xdg_cache");
+  fs.mkdirSync(path.join(xdgCfg, "opencode"), { recursive: true });
+  fs.mkdirSync(path.join(xdgData, "opencode"), { recursive: true });
+  fs.mkdirSync(path.join(xdgCache, "opencode"), { recursive: true });
+  fs.mkdirSync(home, { recursive: true });
+
+  const dbPath = path.join(xdgData, "opencode", "opencode.db");
+  const db = new DatabaseSync(dbPath);
+  db.exec(`
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE project (id TEXT PRIMARY KEY, worktree TEXT, time_created INTEGER);
+    CREATE TABLE project_directory (
+      project_id TEXT NOT NULL, directory TEXT NOT NULL, type TEXT, strategy TEXT, time_created INTEGER NOT NULL,
+      PRIMARY KEY (project_id, directory),
+      FOREIGN KEY (project_id) REFERENCES project(id) ON DELETE CASCADE
+    );
+    CREATE TABLE worktree (
+      project_id TEXT NOT NULL, directory TEXT NOT NULL, strategy TEXT, time_created INTEGER NOT NULL,
+      PRIMARY KEY (project_id, directory),
+      FOREIGN KEY (project_id) REFERENCES project(id) ON DELETE CASCADE
+    );
+    CREATE TABLE session_v2 (
+      id TEXT PRIMARY KEY, project_id TEXT NOT NULL, parent_id TEXT, fork_session_id TEXT, fork_boundary TEXT,
+      directory TEXT NOT NULL, title TEXT, model TEXT, revert TEXT, idle_outcome TEXT,
+      time_created INTEGER, time_updated INTEGER,
+      FOREIGN KEY (project_id) REFERENCES project(id) ON DELETE CASCADE
+    );
+    CREATE TABLE session_message (
+      id TEXT PRIMARY KEY, session_id TEXT NOT NULL, type TEXT NOT NULL, seq INTEGER NOT NULL,
+      time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL,
+      FOREIGN KEY (session_id) REFERENCES session_v2(id) ON DELETE CASCADE
+    );
+    CREATE TABLE session_inbox (
+      id TEXT PRIMARY KEY, session_id TEXT NOT NULL, type TEXT NOT NULL, payload TEXT NOT NULL,
+      FOREIGN KEY (session_id) REFERENCES session_v2(id) ON DELETE CASCADE
+    );
+    CREATE TABLE job (
+      id TEXT PRIMARY KEY, session_id TEXT NOT NULL, child_session_id TEXT, title TEXT
+    );
+  `);
+
+  const projA = path.join(root, "proj-a");
+  const projB = path.join(root, "proj-b");
+  fs.mkdirSync(projA, { recursive: true });
+  fs.mkdirSync(projB, { recursive: true });
+
+  db.prepare("INSERT INTO project VALUES (?, ?, ?)").run("p_a", projA, 100);
+  db.prepare("INSERT INTO project VALUES (?, ?, ?)").run("p_b", projB, 200);
+  db.prepare("INSERT INTO project_directory VALUES (?, ?, NULL, NULL, ?)").run("p_a", projA, 100);
+  db.prepare("INSERT INTO project_directory VALUES (?, ?, NULL, NULL, ?)").run("p_b", projB, 200);
+
+  db.prepare("INSERT INTO session_v2 VALUES (?, ?, NULL, NULL, NULL, ?, ?, ?, NULL, 'failed', 100, 100)").run(
+    "ses_a1", "p_a", projA, "Session A", JSON.stringify({ providerID: "opencode", id: "deepseek-v4.1-flash-free" })
+  );
+  db.prepare("INSERT INTO session_v2 VALUES (?, ?, NULL, NULL, NULL, ?, ?, ?, NULL, 'failed', 200, 200)").run(
+    "ses_b1", "p_b", projB, "Session B", JSON.stringify({ providerID: "opencode", id: "deepseek-v4.1-flash-free" })
+  );
+  db.prepare("INSERT INTO session_message VALUES (?, ?, 'assistant', 1, 100, 100, ?)").run(
+    "msg_a1", "ses_a1", JSON.stringify({ error: { type: "provider.free-limit" }, outcome: "failed", finish: "error" })
+  );
+  db.prepare("INSERT INTO session_message VALUES (?, ?, 'assistant', 1, 200, 200, ?)").run(
+    "msg_b1", "ses_b1", JSON.stringify({ error: { type: "provider.free-limit" }, outcome: "failed", finish: "error" })
+  );
+  db.prepare("INSERT INTO session_inbox VALUES (?, ?, 'err', ?)").run(
+    "inb_a1", "ses_a1", JSON.stringify({ sessionId: "ses_a1", error: { type: "provider.free-limit" } })
+  );
+  db.prepare("INSERT INTO session_inbox VALUES (?, ?, 'err', ?)").run(
+    "inb_b1", "ses_b1", JSON.stringify({ sessionId: "ses_b1", error: { type: "provider.free-limit" } })
+  );
+  db.prepare("INSERT INTO job VALUES (?, ?, ?, ?)").run("job_1", "ses_a1", "ses_b1", "child job");
+  db.close();
+
+  const env = {
+    ...process.env,
+    HOME: home,
+    XDG_CONFIG_HOME: xdgCfg,
+    XDG_DATA_HOME: xdgData,
+    XDG_CACHE_HOME: xdgCache,
+  };
+  return { root, home, xdgCfg, xdgData, xdgCache, dbPath, projA, projB, env };
+}
+
+test("install.sh registers PATH for fish, zsh, bash, and ~/.local/bin symlink (Issue #1)", () => {
+  const sb = makeSandbox();
+  try {
+    fs.mkdirSync(path.join(sb.xdgCfg, "fish"), { recursive: true });
+    const res = child_process.spawnSync("bash", [path.join(REPO, "install.sh")], {
+      env: { ...sb.env, SHELL: "/opt/homebrew/bin/fish", PATH: "/usr/bin:/bin" },
+      encoding: "utf8",
+    });
+    assert.equal(res.status, 0, res.stderr || res.stdout);
+
+    const zshrc = fs.readFileSync(path.join(sb.home, ".zshrc"), "utf8");
+    assert.ok(zshrc.includes(path.join(REPO, "bin")));
+
+    const fishConf = path.join(sb.xdgCfg, "fish", "conf.d", "opencode-unlimited.fish");
+    assert.ok(fs.existsSync(fishConf));
+    assert.ok(fs.readFileSync(fishConf, "utf8").includes("fish_add_path"));
+
+    const link = path.join(sb.home, ".local", "bin", "opencode-unlimited");
+    assert.equal(fs.readlinkSync(link), CLI);
+
+    // Uninstall cleans up the fish conf and symlink
+    const unRes = child_process.spawnSync(process.execPath, [CLI, "uninstall"], {
+      env: sb.env,
+      encoding: "utf8",
+    });
+    assert.equal(unRes.status, 0);
+    assert.equal(fs.existsSync(fishConf), false);
+    assert.equal(fs.existsSync(link), false);
+  } finally {
+    fs.rmSync(sb.root, { recursive: true, force: true });
+  }
+});
+
+test("relative paths and scoped clear do not leak across projects", () => {
+  const sb = makeSandbox();
+  try {
+    const sessOut = child_process.spawnSync(process.execPath, [CLI, "sessions", "."], {
+      cwd: sb.projA, env: sb.env, encoding: "utf8",
+    });
+    assert.equal(sessOut.status, 0);
+    assert.ok(sessOut.stdout.includes("ses_a1"));
+    assert.ok(!sessOut.stdout.includes("ses_b1"));
+
+    // Clear with non-matching folder must clear 0 sessions, not all sessions
+    const missingDir = path.join(sb.root, "does-not-exist");
+    child_process.spawnSync(process.execPath, [CLI, "clear", missingDir], {
+      cwd: sb.projA, env: sb.env, encoding: "utf8",
+    });
+    let db = new DatabaseSync(sb.dbPath, { readOnly: true });
+    let msgB = JSON.parse(db.prepare("SELECT data FROM session_message WHERE id = 'msg_b1'").get().data);
+    assert.equal(msgB.error.type, "provider.free-limit");
+    db.close();
+
+    // Scoped clear "." inside projA clears only projA (messages + inbox), leaving projB untouched
+    child_process.spawnSync(process.execPath, [CLI, "clear", "."], {
+      cwd: sb.projA, env: sb.env, encoding: "utf8",
+    });
+    db = new DatabaseSync(sb.dbPath, { readOnly: true });
+    const msgA = JSON.parse(db.prepare("SELECT data FROM session_message WHERE id = 'msg_a1'").get().data);
+    msgB = JSON.parse(db.prepare("SELECT data FROM session_message WHERE id = 'msg_b1'").get().data);
+    const inbA = db.prepare("SELECT count(*) c FROM session_inbox WHERE id = 'inb_a1'").get().c;
+    const inbB = db.prepare("SELECT count(*) c FROM session_inbox WHERE id = 'inb_b1'").get().c;
+    db.close();
+
+    assert.equal(msgA.error, undefined);
+    assert.equal(msgB.error.type, "provider.free-limit");
+    assert.equal(inbA, 0);
+    assert.equal(inbB, 1);
+  } finally {
+    fs.rmSync(sb.root, { recursive: true, force: true });
+  }
+});
+
+test("model-switch supports opencode/* without models.json and 1-arg model inspect", () => {
+  const sb = makeSandbox();
+  try {
+    const resSet = child_process.spawnSync(process.execPath, [CLI, "model", ".", "opencode/qwen-3.6-plus-free"], {
+      cwd: sb.projA, env: sb.env, encoding: "utf8",
+    });
+    assert.equal(resSet.status, 0);
+    assert.ok(resSet.stdout.includes("opencode/qwen-3.6-plus-free"), resSet.stdout);
+
+    const resGet = child_process.spawnSync(process.execPath, [CLI, "model", "."], {
+      cwd: sb.projA, env: sb.env, encoding: "utf8",
+    });
+    assert.equal(resGet.status, 0);
+    assert.ok(resGet.stdout.includes("ses_a1  opencode/qwen-3.6-plus-free"), resGet.stdout);
+
+    // Non-existent relative path should not be parsed as provider/model
+    const resMissing = child_process.spawnSync(process.execPath, [CLI, "model", "./no-such-dir"], {
+      cwd: sb.projA, env: sb.env, encoding: "utf8",
+    });
+    assert.ok(resMissing.stdout.includes("no sessions for folder"), resMissing.stdout);
+  } finally {
+    fs.rmSync(sb.root, { recursive: true, force: true });
+  }
+});
+
+test("reset --dry uses pool.length instead of pool.Count", () => {
+  const sb = makeSandbox();
+  try {
+    fs.writeFileSync(path.join(sb.xdgCfg, "opencode", "unlimited.json"), JSON.stringify({
+      proxyPool: ["socks5://127.0.0.1:1080", "socks5://127.0.0.1:1081"],
+      proxyIndex: 0,
+    }));
+    const res = child_process.spawnSync(process.execPath, [CLI, "reset", "--dry"], {
+      env: sb.env, encoding: "utf8",
+    });
+    assert.equal(res.status, 0);
+    assert.ok(res.stdout.includes("would rotate to: socks5://127.0.0.1:1081 (2 in the pool)"), res.stdout);
+  } finally {
+    fs.rmSync(sb.root, { recursive: true, force: true });
+  }
+});
+
+test("egress.blockKey properly expands compressed IPv6 and rejects unavailable", () => {
+  const egress = require(path.join(REPO, "lib", "egress.js"));
+  assert.equal(egress.blockKey("2001:db8::1"), "2001:db8:0:0::/64");
+  assert.equal(egress.blockKey("2001:0db8:0001::abcd%eth0"), "2001:db8:1:0::/64");
+  assert.equal(egress.blockKey("::1"), "0:0:0:0::/64");
+  assert.equal(egress.blockKey("203.0.113.5"), "203.0.113.5/32");
+  assert.equal(egress.blockKey("unavailable"), "");
+});
+
+test("unlimited-shield plugin reads unlimited-identity.json and injects headers", async () => {
+  const sb = makeSandbox();
+  const origXdg = process.env.XDG_CONFIG_HOME;
+  try {
+    process.env.XDG_CONFIG_HOME = sb.xdgCfg;
+    delete require.cache[require.resolve(path.join(REPO, "lib", "identity.js"))];
+    const idMod = require(path.join(REPO, "lib", "identity.js"));
+    const rot = idMod.rotate();
+
+    const plugin = (await import(path.join(REPO, "plugins", "unlimited-shield.js") + `?t=${Date.now()}`)).default;
+    const hooks = {};
+    await plugin.setup({
+      session: { hook: async (name, fn) => { hooks[name] = fn; } },
+      app: { log: () => {} },
+    });
+    const headers = {};
+    hooks["model.request"]({ headers, sessionID: "ses_123" });
+    assert.match(headers["x-opencode-project"], /^[0-9a-f]{40}$/);
+    assert.equal(headers["x-opencode-device-id"], rot.deviceId);
+    assert.match(headers["x-opencode-session-id"], /^ses_[0-9a-f]{64}$/);
+  } finally {
+    if (origXdg === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = origXdg;
+    fs.rmSync(sb.root, { recursive: true, force: true });
+  }
+});
+
+test("session-reid updates job.child_session_id and detectSchema handles empty DB", () => {
+  const sb = makeSandbox();
+  try {
+    const res = child_process.spawnSync(process.execPath, [CLI, "reid", "ses_b1", "--db", sb.dbPath], {
+      env: sb.env, encoding: "utf8",
+    });
+    assert.equal(res.status, 0);
+    const db = new DatabaseSync(sb.dbPath, { readOnly: true });
+    const jobRow = db.prepare("SELECT * FROM job WHERE id = 'job_1'").get();
+    db.close();
+    assert.notEqual(jobRow.child_session_id, "ses_b1");
+    assert.ok(jobRow.child_session_id.startsWith("ses_"));
+
+    const empty = new DatabaseSync(":memory:");
+    empty.exec("CREATE TABLE session_v2 (id TEXT PRIMARY KEY, project_id TEXT, directory TEXT)");
+    const ocInfo = require(path.join(REPO, "lib", "oc-info.js"));
+    const schema = ocInfo.detectSchema(empty, { deep: false });
+    empty.close();
+    assert.equal(schema.sessionTable, "session_v2");
+  } finally {
+    fs.rmSync(sb.root, { recursive: true, force: true });
+  }
+});
+
+test("install handles JSONC comments and trailing commas in opencode.jsonc", () => {
+  const sb = makeSandbox();
+  try {
+    const jsoncPath = path.join(sb.xdgCfg, "opencode", "opencode.jsonc");
+    fs.writeFileSync(jsoncPath, `{
+  // comment line
+  "theme": "dark", /* block comment */
+  "commands": {
+    "existing": { "template": "hi", },
+  },
+}\n`);
+    const res = child_process.spawnSync(process.execPath, [CLI, "install"], {
+      env: sb.env, encoding: "utf8",
+    });
+    assert.equal(res.status, 0);
+    const parsed = JSON.parse(fs.readFileSync(jsoncPath, "utf8"));
+    assert.equal(parsed.theme, "dark");
+    assert.ok(parsed.commands["opencode-unlimited:reset"]);
+  } finally {
+    fs.rmSync(sb.root, { recursive: true, force: true });
+  }
+});
+
+test("proxy-bridge splitHostPort and socks5Connect preserve coalesced leftover bytes", async () => {
+  const { splitHostPort, socks5Connect } = require(path.join(REPO, "lib", "proxy-bridge.js"));
+  assert.deepEqual(splitHostPort("[::1]:8080"), { host: "::1", port: 8080 });
+  assert.deepEqual(splitHostPort("::1"), { host: "::1", port: 80 });
+  assert.deepEqual(splitHostPort("example.com:443"), { host: "example.com", port: 443 });
+
+  const server = net.createServer((sock) => {
+    sock.once("data", () => {
+      sock.write(Buffer.from([0x05, 0x00]));
+      sock.once("data", () => {
+        // Coalesce SOCKS5 reply + initial payload "HELLO"
+        const reply = Buffer.from([0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0x00, 0x50]);
+        sock.write(Buffer.concat([reply, Buffer.from("HELLO")]));
+      });
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const port = server.address().port;
+    const { socket, leftover } = await socks5Connect(
+      { host: "127.0.0.1", port, username: "", password: "" },
+      { host: "example.com", port: 80 },
+      () => {},
+    );
+    assert.equal(leftover.toString("utf8"), "HELLO");
+    socket.destroy();
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("proxy-bridge relays half-closed CONNECT tunnels and closes sockets on 400/431", async () => {
+  const { start } = require(path.join(REPO, "lib", "proxy-bridge.js"));
+
+  const tcpOrigin = net.createServer({ allowHalfOpen: true }, (sock) => {
+    sock.pipe(sock);
+    sock.on("error", () => {});
+  });
+  await new Promise((r) => tcpOrigin.listen(0, "127.0.0.1", r));
+  const tcpPort = tcpOrigin.address().port;
+
+  const socks = net.createServer({ allowHalfOpen: true }, (client) => {
+    let stage = "greeting";
+    let buf = Buffer.alloc(0);
+    let remote = null;
+    client.on("error", () => remote && remote.destroy());
+    const onData = (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      if (stage === "greeting" && buf.length >= 3) {
+        buf = buf.subarray(3);
+        client.write(Buffer.from([0x05, 0x00]));
+        stage = "req";
+      }
+      if (stage === "req" && buf.length >= 7) {
+        const len = buf[4];
+        if (buf.length < 5 + len + 2) return;
+        const host = buf.subarray(5, 5 + len).toString("utf8");
+        const port = (buf[5 + len] << 8) | buf[6 + len];
+        buf = buf.subarray(7 + len);
+        client.removeListener("data", onData);
+        remote = net.connect({ host, port, allowHalfOpen: true }, () => {
+          client.write(Buffer.from([0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0]));
+          if (buf.length) remote.write(buf);
+          client.pipe(remote);
+          remote.pipe(client);
+        });
+        remote.on("error", () => client.destroy());
+        client.on("close", () => remote.destroy());
+        remote.on("close", () => client.destroy());
+      }
+    };
+    client.on("data", onData);
+  });
+  await new Promise((r) => socks.listen(0, "127.0.0.1", r));
+  const socksPort = socks.address().port;
+
+  const bridgePort = await new Promise((resolve) => {
+    const s = net.createServer();
+    s.listen(0, "127.0.0.1", () => {
+      const p = s.address().port;
+      s.close(() => resolve(p));
+    });
+  });
+
+  const bridge = start({
+    listen: `127.0.0.1:${bridgePort}`,
+    upstream: `socks5://127.0.0.1:${socksPort}`,
+    logPath: "",
+  });
+  await new Promise((r) => setTimeout(r, 50));
+
+  try {
+    const payload = Buffer.alloc(32 * 1024, 0x41);
+    const echoed = await new Promise((resolve, reject) => {
+      const sock = net.connect({ host: "127.0.0.1", port: bridgePort }, () => {
+        sock.write(`CONNECT 127.0.0.1:${tcpPort} HTTP/1.1\r\nHost: 127.0.0.1:${tcpPort}\r\n\r\n`);
+      });
+      let established = false;
+      let head = Buffer.alloc(0);
+      let body = Buffer.alloc(0);
+      sock.on("data", (c) => {
+        if (!established) {
+          head = Buffer.concat([head, c]);
+          const idx = head.indexOf("\r\n\r\n");
+          if (idx < 0) return;
+          established = true;
+          const rest = head.subarray(idx + 4);
+          if (rest.length) body = Buffer.concat([body, rest]);
+          sock.end(payload);
+        } else {
+          body = Buffer.concat([body, c]);
+        }
+        if (established && body.length >= payload.length) {
+          sock.destroy();
+          resolve(body);
+        }
+      });
+      sock.on("error", reject);
+    });
+    assert.ok(echoed.equals(payload));
+
+    const err400 = await new Promise((resolve) => {
+      const s = net.connect({ host: "127.0.0.1", port: bridgePort }, () => {
+        s.write("GET /relative HTTP/1.1\r\nHost: x\r\n\r\n");
+      });
+      let d = "";
+      s.on("data", (c) => (d += c.toString()));
+      s.on("end", () => resolve(d));
+    });
+    assert.ok(err400.startsWith("HTTP/1.1 400"));
+  } finally {
+    await new Promise((r) => bridge.close(r));
+    await new Promise((r) => socks.close(r));
+    await new Promise((r) => tcpOrigin.close(r));
+  }
+});
